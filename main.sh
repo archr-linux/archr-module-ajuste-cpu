@@ -8,8 +8,14 @@
 # or memory.
 DATA="${ARCHR_MODULE_DATA:-$HOME}/games.json"
 # "<game id> <kHz>" of each game the module caps: launch.before answers
-# from it at once (the launcher waits 300 ms at most), tune.jq comes after.
+# from it at once (the launcher waits 300 ms at most).
 CAPS="${ARCHR_MODULE_DATA:-$HOME}/caps"
+# The launch under way, {"id", "game"}: written at launch.before with no
+# program started (the launcher shuts the module down 500 ms after it
+# answers, and kills it then; jq over games.json took ~450 ms at 600 MHz
+# on an R36S, so 1.0.0 lost the launch, and the session, now and then).
+# game.ended learns from it.
+LAUNCH="${ARCHR_MODULE_DATA:-$HOME}/launch"
 TUNE="${ARCHR_MODULE_DIR:-$(dirname "$0")}/tune.jq"
 OPPS='[]'
 TOP=0
@@ -35,8 +41,8 @@ cap_of() {
 game_id() { printf 'g%s' "$(printf '%s' "$1" | cksum | cut -d' ' -f1)"; }
 
 handle() {
-    local line=$1 id method name item key gid
-    eval "$(jq -r '@sh "id=\(.id // "null") method=\(.method // "") name=\(.params.name // "") item=\(.params.context.item // "") key=\(.params.game.game_key // .params.data.game.game_key // "")"' <<<"${line}")" || return
+    local line=$1 id method name item key gid system core game
+    eval "$(jq -r '@sh "id=\(.id // "null") method=\(.method // "") name=\(.params.name // "") item=\(.params.context.item // "") key=\(.params.game.game_key // .params.data.game.game_key // "") system=\(.params.game.system // "") core=\(.params.game.core // "") game=\(.params.game // null | tojson)"' <<<"${line}")" || return
     case "${method}" in
         initialize)
             OPPS=$(jq -c '.params.cpu.opps // [] | sort' <<<"${line}")
@@ -47,25 +53,38 @@ handle() {
             printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "${id}"
             exit 0
             ;;
-        launch.before | action.invoke) ;;
+        launch.before)
+            # Only builtins from here to the answer and the launch written
+            # down. No emulated game (a tool such as the File Manager, a
+            # media player, a stream: no core) is neither capped nor learned.
+            gid=""
+            [ -n "${key}" ] && gid=$(game_id "${key}")
+            local cap=""
+            case "${system}" in tools | mplayer | music | moonlight) core="" ;; esac
+            [ -n "${core}" ] && [ -n "${gid}" ] && cap=$(cap_of "${gid}")
+            if [ -n "${cap}" ]; then
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"decision":"modify","changes":{"cpu_max_khz":%s}}}\n' "${id}" "${cap}"
+            else
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"decision":"allow"}}\n' "${id}"
+            fi
+            if [ -n "${core}" ] && [ -n "${gid}" ]; then
+                printf '{"id":"%s","game":%s}\n' "${gid}" "${game}" >"${LAUNCH}"
+            else
+                : >"${LAUNCH}"
+            fi
+            return
+            ;;
+        action.invoke) ;;
         event) [ "${name}" = game.ended ] || return ;;
         *)
             [ "${id}" = null ] || printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"%s"}}\n' "${id}" "${method}"
             return
             ;;
     esac
-    gid=""
-    [ -n "${key}" ] && gid=$(game_id "${key}")
-    local early=""
-    if [ "${method}" = launch.before ]; then
-        local cap
-        cap=$(cap_of "${gid}")
-        if [ -n "${cap}" ]; then
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"decision":"modify","changes":{"cpu_max_khz":%s}}}\n' "${id}" "${cap}"
-        else
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"decision":"allow"}}\n' "${id}"
-        fi
-        early=1
+    local pend=""
+    if [ "${method}" = event ]; then
+        [ -s "${LAUNCH}" ] && pend=$(<"${LAUNCH}")
+        rm -f "${LAUNCH}"
     fi
     # The new state first, then the lines for the launcher.
     {
@@ -75,10 +94,9 @@ handle() {
             printf '%s\n' "${state}" >"${DATA}.tmp" && mv -f "${DATA}.tmp" "${DATA}"
             caps
         fi
-        # Already answered: tune.jq only records the launch.
-        if [ -n "${early}" ]; then cat >/dev/null; else cat; fi
+        cat
     } < <(jq -c -n --slurpfile st "${DATA}" --argjson msg "${line}" --argjson opps "${OPPS}" \
-        --arg gid "${gid}" --arg item "${item}" --argjson full "${FULL}" -f "${TUNE}")
+        --arg item "${item}" --argjson full "${FULL}" --arg pend "${pend}" -f "${TUNE}")
 }
 
 while IFS= read -r line; do
