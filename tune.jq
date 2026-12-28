@@ -1,10 +1,13 @@
 # The module's logic, one launcher message at a time. In: $st[0] (the
 # state), $msg, $opps (the CPU's ceilings, kHz, lowest first), $item (the
 # item an action is about), $full (battery µAh), $pend (the launch main.sh
-# wrote down at launch.before, as text: {"id", "game"}, or ""). Out: the
-# new state (or null), then one line per launcher message. launch.before
-# never comes here: main.sh answers it and writes the launch down at once,
-# before the launcher's 500 ms to shut the module down run out.
+# wrote down at launch.before, as text: {"id", "game"}, or ""), $imp (an
+# export to merge, as text, or "") and $ids ("<id>\t<game key>" lines, the
+# ids main.sh worked out for its keys). Out: the new state (or null), then
+# one line per launcher message. launch.before never comes here: main.sh
+# answers it and writes the launch down at once, before the launcher's
+# 500 ms to shut the module down run out. Nor do the answers to exportar
+# and importar: main.sh sends them before the files.
 
 # Sessions with fewer active seconds than this do not count (the probe
 # skips the first 30 s, so about two minutes of play).
@@ -54,6 +57,11 @@ def played: (. / 60 | floor) as $m
 def out: .status == "out" or .pinned == true;
 # Learning first, then the ones left out, then the learned.
 def order: if out then 1 elif .status == "learned" then 2 else 0 end;
+# The stage of a game still learning: "Learning" while it looks for the
+# ceiling, then "1 of 3", "2 of 3" for the steady sessions at it.
+def stage: if (.stable // 0) > 0 then {key: "@badge.stage", args: {n: .stable, of: stable_sessions}} else "@badge.learning" end;
+def badge: if out then "@badge.out" elif .status == "learned" then "@badge.learned" else stage end;
+def tone: if out then "muted" elif .status == "learned" then "good" else "info" end;
 # Games on one page of the list: the launcher takes 20 items an update,
 # two of them for the previous and next pages.
 def per_page: 18;
@@ -70,12 +78,12 @@ def item($id):
       detail: {key: "@detail.always", args: {mhz: (top | mhz)}}
     } elif .status == "learned" then {
       subtitle: {key: "@sub.learned", args: {system: .sysname, n: .sessions}},
-      value: (.cap | mhz),
-      detail: ($g | saving | if . == null or . <= 0 then "" else {key: "@detail.saving", args: {pct: .}} end)
+      badge: "@badge.learned", tone: "good",
+      detail: ($g | saving | if . == null or . <= 0 then ($g.cap | mhz)
+        else {key: "@detail.learned", args: {mhz: ($g.cap | mhz), pct: .}} end)
     } else {
       subtitle: {key: "@sub.testing", args: {system: .sysname, mhz: (.cap | mhz)}},
-      badge: "@badge.learning", tone: "info",
-      detail: {key: "@detail.session", args: {n: ([.stable + 1, stable_sessions] | min), of: stable_sessions}}
+      badge: stage, tone: "info"
     } end;
 
 def page:
@@ -108,8 +116,7 @@ def detail($id):
     update("row:cabeca"; {items: [{
       id: $id, title: $g.name,
       subtitle: {key: "@sub.core", args: {system: $g.sysname, core: $g.core}},
-      badge: (if $g | out then "@badge.out" elif $g.status == "learned" then "@badge.learned" else "@badge.learning" end),
-      tone: (if $g | out then "muted" elif $g.status == "learned" then "good" else "info" end),
+      badge: ($g | badge), tone: ($g | tone),
       game: {system: $g.system, game_key: $g.key}
     }]}),
     update("row:barras"; {items: [$g.hist | to_entries | sort_by(.key | tonumber) | .[] | (.key | tonumber) as $khz
@@ -176,6 +183,59 @@ def learn($perf):
         else .stable += 1 | if .stable >= stable_sessions then .status = "learned" else . end end
     end;
 
+# Import. An export is {module: "ajuste-cpu", format: 1, games: {...}},
+# games as in games.json. Each game is checked field by field and rebuilt
+# with only what this module knows; one that fails a check, is no emulated
+# game or has a ceiling this CPU lacks (an export of another device) is
+# skipped, never the whole file. Games are matched by system and game key.
+def max_games: 2000;
+def count: type == "number" and . >= 0 and . < 1e12;
+def num_or_null: if count then . else null end;
+def text($n): if type == "string" and length >= 1 and length <= $n and (test("[[:cntrl:]]") | not) then . else null end;
+def opp: . as $c | if type == "number" and ($opps | index($c)) != null then . else null end;
+def clean:
+  select(type == "object")
+  | select((.key | text(1024)) != null and (.system | type) == "string" and (.system | test("^[A-Za-z0-9_.+-]{1,64}$"))
+      and (.cap | opp) != null and (.status | IN("learning", "learned", "out"))
+      and (.sessions | count) and ((.stable // 0) | count))
+  | {cap, floor: (.floor | opp), stable: ([(.stable // 0 | floor), stable_sessions - (if .status == "learned" then 0 else 1 end)] | min), sessions: (.sessions | floor),
+     over: (.over | if count then floor else null end), status, pinned: (if .pinned == true then true else null end),
+     hist: (.hist | if type == "object" then with_entries(select((.key | test("^[0-9]{1,8}$")) and (.value | type) == "object")
+       | .value |= ({n: (.n | num_or_null), busy: (.busy | num_or_null), limit: (.limit | num_or_null),
+           ma: (.ma | num_or_null), man: (.man | num_or_null)} | with_entries(select(.value != null))))
+       else {} end),
+     name: (.name | text(256) // null), system, key, sysname: (.sysname | text(128) // null), core: (.core | text(128) // ""),
+     plays: (.plays | num_or_null), played: (.played | num_or_null), updated: (.updated | num_or_null),
+     last: (.last | if IN("counted", "short", "idle", "unmeasured", "fastforward") then . else null end)}
+  | .name //= (.key | split("/") | last) | .sysname //= .system
+  | .plays //= .sessions | .played //= 0
+  | with_entries(select(.value != null or .key == "floor"))
+  | select(not_a_game | not);
+# How far a game got: learned, left out or always at the maximum (done);
+# learning with counted sessions; nothing yet.
+def progress: if out or .status == "learned" then 2 elif .sessions > 0 then 1 else 0 end;
+# The merge rule: the exported game replaces the one here only if it got
+# further, or as far and was changed later (`updated`, from 1.2.0 on; none
+# is oldest). Anything else keeps the game here as it is: importing the
+# same file twice changes nothing, and a game learned further here after
+# the export is never undone. The play time is the larger of the two.
+def wins($e; $l): ($e | progress) as $a | ($l | progress) as $b
+  | $a > $b or ($a == $b and ($e.updated // 0) > ($l.updated // 0));
+def merge($doc):
+  ($ids | split("\n") | map(select(length > 0) | split("\t") | {key: (.[1:] | join("\t")), value: .[0]}) | from_entries) as $idof
+  | [$doc.games[] | clean] as $valid
+  | reduce $valid[] as $e ({s: ., added: 0, updated: 0, kept: 0, skipped: (($doc.games | length) - ($valid | length))};
+      $idof[$e.key] as $id
+      | .s.games[$id // ""] as $l
+      | if $id == null then .skipped += 1
+        elif $l == null then .s.games[$id] = $e | .added += 1
+        elif $l.system != $e.system or $l.key != $e.key then .skipped += 1
+        elif wins($e; $l) then
+          .s.games[$id] = ($e + {plays: ([$e.plays, $l.plays // 0] | max), played: ([$e.played, $l.played // 0] | max)})
+          | .updated += 1
+        else .kept += 1 end);
+def notify($key; $args): {jsonrpc: "2.0", method: "ui.notify", params: {key: $key, args: $args}};
+
 $st[0] as $s
 | ($msg.params // {}) as $p
 | ($pend | try fromjson catch null) as $pd
@@ -197,7 +257,7 @@ $st[0] as $s
         | (if ($d.seconds | type) == "number" and $d.seconds > 0 and $d.seconds < 86400 then $d.seconds
            else (($d.perf.seconds // 0) + 30) end) as $secs
         | ($s | .games[$l.id] = (known($l.id; $l.game)
-            | .plays += 1 | .played += $secs | .last = $why
+            | .plays += 1 | .played += $secs | .last = $why | .updated = (now | floor)
             | if $why == "counted" then learn($d.perf) else . end)
           | .pending = null) as $n
         | $n, ($n | page)
@@ -205,18 +265,27 @@ $st[0] as $s
   elif $msg.method == "action.invoke" then
     if $p.action == "reaprender" and $s.games[$item] != null then
       ($s | .games[$item] |= (.cap = top | .floor = null | .stable = 0 | .over = 0 | .sessions = 0 | .hist = {}
-        | .pinned = false | del(.last)
+        | .pinned = false | del(.last) | .updated = (now | floor)
         | .status = (if (.system | heavy) then "out" else "learning" end))) as $n
       | $n, reply({}), ($n | page, detail($item)),
         {jsonrpc: "2.0", method: "ui.notify", params: {key: "@notify.relearn", args: {name: $n.games[$item].name}}}
     elif $p.action == "maximo" and $s.games[$item] != null then
-      ($s | .games[$item].pinned = (.games[$item].pinned | not)) as $n
+      ($s | .games[$item] |= (.pinned = (.pinned | not) | .updated = (now | floor))) as $n
       | $n, reply({}), ($n | page, detail($item)),
         {jsonrpc: "2.0", method: "ui.notify", params: {key: (if $n.games[$item].pinned then "@notify.max" else "@notify.auto" end),
           args: {name: $n.games[$item].name}}}
     elif $p.action == "pagina" then
       ($s | .page = ((.page // 0) + (if $item == "pagina-anterior" then -1 else 1 end) | [., 0] | max)) as $n
       | $n, reply({}), ($n | page)
+    elif $p.action == "importar" then
+      ($imp | try fromjson catch null) as $doc
+      | if ($doc | type) != "object" or $doc.module != "ajuste-cpu" or $doc.format != 1 or ($doc.games | type) != "object" then
+          null, notify("@notify.import_bad"; {})
+        elif ($doc.games | length) > max_games then null, notify("@notify.import_big"; {})
+        else ($s | merge($doc)) as $r
+          | (if $r.s == $s then null else $r.s end), ($r.s | page),
+            notify(if $r.skipped > 0 then "@notify.imported_skip" else "@notify.imported" end; $r | del(.s))
+        end
     elif $p.action == "detalhes" then
       null, reply({}), ($s | detail($item))
     else null, reply({}) end

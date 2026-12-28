@@ -158,6 +158,150 @@ check "old data: the launch 1.0.0 kept still counts" '[ "$(game psx/old | jq ".h
 session psx/old 60 0 0 >/dev/null
 check "old data: the next session goes on" '[ "$(game psx/old | jq -c "[.sessions, .hist[\"408000\"].n]")" = "[4,1]" ]'
 
+
+# Stages in the list (1.2.0): "Learning" while it looks for the ceiling,
+# "1 of 3" and "2 of 3" for the steady sessions, then "Learned" with the
+# ceiling below it.
+ROOT=${DATA}
+DATA=${ROOT}/stages
+mkdir -p "${DATA}"
+gid() { printf 'g%s' "$(printf %s "$1" | cksum | cut -d' ' -f1)"; }
+item_of() { list | jq -c --arg id "$(gid "$1")" '.[] | select(.id == $id)'; }
+session snes/st 50 0 0 >/dev/null # 1416 → 1008, still looking
+echo "${OPPS}" | run >"${DATA}/last"
+check "stage: looking for the ceiling is only Learning" '[ "$(item_of snes/st | jq -c "[.badge, .tone, .detail]")" = "[\"@badge.learning\",\"info\",null]" ]'
+session snes/st 85 0 0 >/dev/null # steady at 1008
+check "stage: one steady session is 1 of 3" '[ "$(list | jq -c --arg id "$(gid snes/st)" ".[] | select(.id == \$id) | .badge")" = "{\"key\":\"@badge.stage\",\"args\":{\"n\":1,\"of\":3}}" ]'
+session snes/st 85 0 0 >/dev/null
+check "stage: two are 2 of 3" '[ "$(list | jq -c --arg id "$(gid snes/st)" ".[] | select(.id == \$id) | .badge.args.n")" = 2 ]'
+press detalhes "$(gid snes/st)" >/dev/null
+check "stage: the detail header shows it too" '[ "$(grep "row:cabeca" "${DATA}/last" | jq -c ".params.items[0].badge.args")" = "{\"n\":2,\"of\":3}" ]'
+session snes/st 85 0 0 >/dev/null
+check "stage: three are Learned, the ceiling below" '[ "$(list | jq -c --arg id "$(gid snes/st)" ".[] | select(.id == \$id) | [.badge, .tone, .detail, .value]")" = "[\"@badge.learned\",\"good\",\"1008 MHz\",null]" ]'
+session snes/st 97 10 0 >/dev/null
+check "stage: a learned game at the limit stays Learned, a step up" '[ "$(game snes/st | jq -c "[.status, .cap]")" = "[\"learned\",1416000]" ]'
+session snes/up 50 0 0 >/dev/null # 1416 → 1008
+session snes/up 97 10 0 >/dev/null # at the limit: back to 1416, floor 1008
+check "stage: a step up starts the count again" '[ "$(item_of snes/up | jq -r .badge)" = "@badge.learning" ]'
+# The saving, when there is one, beside the ceiling.
+jq --arg id "$(gid snes/st)" '.games[$id] |= (.cap = 1008000 | .hist["1008000"] += {ma: 300, man: 1} | .hist["1416000"] = {n: 1, busy: 50, limit: 0, ma: 400, man: 1})' \
+  "${DATA}/games.json" >"${DATA}/g" && mv "${DATA}/g" "${DATA}/games.json"
+echo "${OPPS}" | run >"${DATA}/last"
+check "stage: Learned with the saving" '[ "$(item_of snes/st | jq -c .detail)" = "{\"key\":\"@detail.learned\",\"args\":{\"mhz\":\"1008 MHz\",\"pct\":25}}" ]'
+
+# Export and import (1.2.0).
+ROMS=${ROOT}/roms
+mkdir -p "${ROMS}"
+run() { ARCHR_MODULE_DATA=${DATA} ARCHR_MODULE_DIR=${MODULE} ARCHR_TUNE_ROMS=${ROMS} bash "${MODULE}/main.sh"; }
+act() { # action; the module's lines in ${DATA}/last
+  { echo "${OPPS}"; printf '{"jsonrpc":"2.0","id":3,"method":"action.invoke","params":{"action":"%s","context":{}}}\n' "$1"; } | run >"${DATA}/last"
+}
+said() { grep '"ui.notify"' "${DATA}/last" | tail -n 1 | jq -c '.params | [.key, .args]'; }
+answered_first() { [ "$(grep -v '"row:' "${DATA}/last" | grep -v '"ready"' | head -n 1 | jq -c .)" = '{"jsonrpc":"2.0","id":3,"result":{}}' ]; }
+FILE=${ROMS}/ajuste-cpu/ajuste-cpu.json
+act exportar
+check "export: answered before the file" answered_first
+check "export: to the ROMs card when it can write there" '[ "$(said)" = "[\"@notify.exported_roms\",{\"n\":2}]" ] && [ "$(jq -r .module "${FILE}")" = ajuste-cpu ]'
+check "export: the games as games.json has them" '[ "$(jq -S -c .games "${FILE}")" = "$(jq -S -c .games "${DATA}/games.json")" ] && [ "$(jq .format "${FILE}")" = 1 ]'
+# Where the card is read only (the launcher today): the module's folder.
+ROMS=/proc/no-such-dir act exportar
+check "export: else to the module's folder" '[ "$(said)" = "[\"@notify.exported_data\",{\"n\":2}]" ] && [ "$(jq ".games | length" "${DATA}/ajuste-cpu.json")" = 2 ]'
+rm -f "${DATA}/ajuste-cpu.json"
+
+# A reinstall: an empty module, the file back on the card.
+SRC=${DATA}
+DATA=${ROOT}/fresh
+mkdir -p "${DATA}"
+act exportar
+check "export: nothing learned exports nothing, the old file stays" '[ "$(said)" = "[\"@notify.export_empty\",{}]" ] && [ "$(jq ".games | length" "${FILE}")" = 2 ]'
+act importar
+check "import: answered before the file" answered_first
+check "import: round trip" '[ "$(said)" = "[\"@notify.imported\",{\"added\":2,\"updated\":0,\"kept\":0,\"skipped\":0}]" ] && [ "$(jq -S -c .games "${DATA}/games.json")" = "$(jq -S -c .games "${SRC}/games.json")" ]'
+check "import: the list shows them" '[ "$(list | jq -r ".[] | select(.id == \"$(gid snes/st)\") | .badge")" = "@badge.learned" ]'
+reply=$( { echo "${OPPS}"; before snes/st; } | run)
+check "import: the next launch has the learned ceiling" '[ "$(jq -r "select(.id == 2) | .result.changes.cpu_max_khz" <<<"${reply}")" = 1008000 ]'
+cp "${DATA}/games.json" "${ROOT}/before"
+act importar
+check "import: the same file twice changes nothing" '[ "$(said | jq -c ".[1]")" = "{\"added\":0,\"updated\":0,\"kept\":2,\"skipped\":0}" ] && cmp -s "${DATA}/games.json" "${ROOT}/before"'
+
+# The merge rule: by system and game key; the exported game only if it got
+# further, or as far and changed later; the play time is the larger.
+DATA=${ROOT}/merge
+mkdir -p "${DATA}"
+entry() { # key status sessions stable updated plays
+  jq -c -n --arg k "$1" --arg st "$2" --argjson se "$3" --argjson sb "$4" --argjson up "$5" --argjson pl "$6" \
+    '{cap: (if $st == "learned" then 816000 else 1008000 end), floor: null, stable: $sb, sessions: $se, hist: {"1008000": {n: 1, busy: 60, limit: 0, ma: 400, man: 1}},
+      status: $st, name: ($k | split("/") | last), system: ($k | split("/") | first), key: $k, sysname: "Sys", core: "c",
+      plays: $pl, played: ($pl * 300), updated: $up}'
+}
+doc() { # entries…
+  local games="{}" e n=0
+  for e in "$@"; do n=$((n + 1)); games=$(jq -c --argjson e "${e}" --arg id "g${n}" '. + {($id): $e}' <<<"${games}"); done
+  jq -c -n --argjson g "${games}" '{module: "ajuste-cpu", format: 1, version: "1.2.0", exported: 1, games: $g}'
+}
+state() { # entries…
+  local e out='{"games":{},"pending":null}'
+  for e in "$@"; do out=$(jq -c --argjson e "${e}" --arg id "$(gid "$(jq -r .key <<<"${e}")")" '.games[$id] = $e' <<<"${out}"); done
+  printf '%s\n' "${out}" >"${DATA}/games.json"
+}
+state "$(entry gba/learned-here learned 5 3 100 9)" "$(entry gba/learning-here learning 1 1 900 2)" \
+  "$(entry gba/same learning 2 1 100 1)" "$(entry gba/newer-here learning 2 1 900 1)" "$(entry gba/nothing-here learning 0 0 900 4)"
+doc "$(entry gba/learned-here learning 2 1 500 3)" "$(entry gba/learning-here learned 4 3 100 6)" \
+  "$(entry gba/same learning 3 2 200 5)" "$(entry gba/newer-here learning 3 2 200 1)" "$(entry gba/nothing-here learning 1 0 100 1)" \
+  "$(entry gba/new learned 3 3 100 3)" >"${FILE}"
+act importar
+check "merge: counts" '[ "$(said | jq -c ".[1]")" = "{\"added\":1,\"updated\":3,\"kept\":2,\"skipped\":0}" ]'
+check "merge: learned here, learning there: kept" '[ "$(game gba/learned-here | jq -c "[.status, .sessions, .plays]")" = "[\"learned\",5,9]" ]'
+check "merge: learning here, learned there: taken, the larger play time" '[ "$(game gba/learning-here | jq -c "[.status, .sessions, .plays, .played]")" = "[\"learned\",4,6,1800]" ]'
+check "merge: as far, changed later there: taken" '[ "$(game gba/same | jq -c "[.stable, .plays]")" = "[2,5]" ]'
+check "merge: as far, changed later here: kept" '[ "$(game gba/newer-here | jq -c "[.stable, .updated]")" = "[1,900]" ]'
+check "merge: nothing counted here: taken, the larger play time" '[ "$(game gba/nothing-here | jq -c "[.sessions, .plays]")" = "[1,4]" ]'
+check "merge: a new game, under the id the module gives its key" '[ "$(jq -r --arg id "$(gid gba/new)" ".games[\$id].status" "${DATA}/games.json")" = learned ]'
+# The same key on another system is no match.
+state "$(entry gba/x learning 0 0 0 0)"
+doc "$(entry gba/x learned 3 3 1 1 | jq -c '.system = "gbc"')" >"${FILE}"
+act importar
+check "merge: same key, other system: skipped" '[ "$(said | jq -c ".[1]")" = "{\"added\":0,\"updated\":0,\"kept\":0,\"skipped\":1}" ] && [ "$(game gba/x | jq -r .status)" = learning ]'
+
+# Bad files never break the module nor the list.
+DATA=${ROOT}/bad
+mkdir -p "${DATA}"
+state "$(entry gba/keep learned 3 3 1 1)"
+cp "${DATA}/games.json" "${ROOT}/before"
+alive() { press detalhes "$(gid gba/keep)" >/dev/null; grep -q '"row:fatos"' "${DATA}/last" && cmp -s "${DATA}/games.json" "${ROOT}/before"; }
+bad() { # name [notice]
+  local want=${2:-@notify.import_bad}
+  act importar
+  check "bad file ($1): refused" '[ "$(said | jq -r ".[0]")" = "${want}" ]'
+  check "bad file ($1): nothing changed, the module goes on" alive
+}
+rm -f "${FILE}" "${DATA}/ajuste-cpu.json"
+act importar
+check "import: no file" '[ "$(said)" = "[\"@notify.import_none\",{}]" ]'
+printf 'not json {' >"${FILE}"; bad "not JSON"
+head -c 4000 /dev/urandom >"${FILE}"; bad "binary"
+doc "$(entry gba/a learned 3 3 1 1)" | head -c 120 >"${FILE}"; bad "cut short"
+echo '{"module":"other","format":1,"games":{}}' >"${FILE}"; bad "another module"
+doc "$(entry gba/a learned 3 3 1 1)" | jq -c '.format = 2' >"${FILE}"; bad "a newer format"
+echo '{"module":"ajuste-cpu","format":1,"games":[1,2]}' >"${FILE}"; bad "games not an object"
+echo '[]' >"${FILE}"; bad "a list"
+{ printf '{"module":"ajuste-cpu","format":1,"games":{"g1":"'; head -c 1100000 /dev/zero | tr '\0' a; printf '"}}'; } >"${FILE}"
+bad "over 1 MiB" "@notify.import_big"
+jq -c -n '{module: "ajuste-cpu", format: 1, games: ([range(2001)] | map({key: "g\(.)", value: {}}) | from_entries)}' >"${FILE}"
+bad "over 2000 games" "@notify.import_big"
+# Bad games inside a good file: skipped one by one.
+doc "$(entry gba/good learned 3 3 1 1)" "$(entry gba/other-cpu learned 3 3 1 1 | jq -c '.cap = 1512000')" \
+  "$(entry gba/no-key learned 3 3 1 1 | jq -c 'del(.key)')" "$(entry 'gba/ctl' learned 3 3 1 1 | jq -c '.key = "gba/a\nb"')" \
+  "$(entry tools/fm.sh learning 0 0 1 1 | jq -c '.core = ""')" "$(entry gba/odd learned 3 3 1 1 | jq -c '.status = "weird"')" \
+  "$(entry gba/types learned 3 3 1 1 | jq -c '.sessions = "3"')" \
+  "$(entry gba/stable learning 7 7 1 1)" \
+  "$(entry gba/junk learned 3 3 1 1 | jq -c '.hist = {"x": 1, "816000": {"n": "a", "busy": 50}} | .name = 7 | .extra = "x" | .pinned = "yes"')" >"${FILE}"
+act importar
+check "bad games: skipped, the good ones in" '[ "$(said)" = "[\"@notify.imported_skip\",{\"added\":3,\"updated\":0,\"kept\":0,\"skipped\":6}]" ]'
+check "bad games: a game rebuilt with only known fields" '[ "$(game gba/junk | jq -c "[.hist, .name, .extra, .pinned]")" = "[{\"816000\":{\"busy\":50}},\"junk\",null,null]" ]'
+check "bad games: a learning game is at most 2 of 3" '[ "$(game gba/stable | jq .stable)" = 2 ]'
+check "bad games: the list still comes" '[ "$(list | jq length)" = 4 ]'
+
 [ "${FAILED}" = 0 ] || head -c 600 "${DATA}/last"
 
 exit ${FAILED}

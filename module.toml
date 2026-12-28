@@ -1,5 +1,5 @@
 id = "ajuste-cpu"
-version = "1.1.0"
+version = "1.2.0"
 api_version = 3
 min_launcher = "0.1.0"
 name = { en = "Automatic CPU tuning", pt_BR = "Ajuste automático de CPU", es = "Ajuste automático de CPU", ru = "Автонастройка ЦП" }
@@ -18,8 +18,10 @@ mode = "daemon"
 memory_mb = 24
 
 # Only the CPU ceiling of each launch (cpu-tune), never the GPU or the
-# memory, and never the user's own setting.
+# memory, and never the user's own setting. The ROMs, read only, for one
+# file: an export put back on the card (roms/ajuste-cpu/ajuste-cpu.json).
 [permissions]
+read = ["roms"]
 hooks = ["launch"]
 system = ["cpu-tune"]
 
@@ -42,6 +44,13 @@ section = "@section.games"
 open = "jogo"
 alt_action = "reaprender"
 alt_label = "@hint.relearn"
+
+[[settings.pages.rows]]
+type = "page"
+page = "dados"
+label = "@row.data"
+subtitle = "@row.data_sub"
+section = "@section.data"
 
 [[settings.pages]]
 id = "jogo"
@@ -78,3 +87,25 @@ type = "action"
 action = "maximo"
 label = "@button.max"
 icon = "zap"
+
+[[settings.pages]]
+id = "dados"
+title = "@title.data"
+hint = "@hint.data"
+aside = [
+    { title = "@aside.export", text = "@aside.export_text" },
+    { title = "@aside.import", text = "@aside.import_text" },
+    { title = "@aside.merge", text = "@aside.merge_text" },
+]
+
+[[settings.pages.rows]]
+type = "action"
+action = "exportar"
+label = "@button.export"
+confirm = "@confirm.export"
+
+[[settings.pages.rows]]
+type = "action"
+action = "importar"
+label = "@button.import"
+confirm = "@confirm.import"
